@@ -515,6 +515,70 @@ describe("DirectEndpoints over T3 Connect", () => {
   );
 });
 
+describe("DirectEndpoints devUrl", () => {
+  const makeWithDevUrl = (devUrl: URL | undefined) =>
+    DirectEndpoints.make.pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.effect(
+            ServerConfig.ServerConfig,
+            Effect.map(ServerConfig.ServerConfig, (config) => ({
+              ...config,
+              host: "127.0.0.1",
+              port: 13773,
+              devUrl,
+              tailscaleServeEnabled: false,
+            })),
+          ).pipe(
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-direct-dev-" })),
+            Layer.provide(NodeServices.layer),
+          ),
+          Layer.succeed(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(EnvironmentId.make("dev-share-test")),
+            getDescriptor: Effect.die("unused"),
+          }),
+          layerConnect(),
+          NodeFileSystem.layer,
+          layerTailscaleUp,
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make((request) => Effect.succeed(serveProbeResponse(request, 200))),
+          ),
+        ),
+      ),
+    );
+
+  effectIt.effect("advertises a non-loopback tailnet devUrl as a tailnet direct endpoint", () =>
+    Effect.gen(function* () {
+      const service = yield* makeWithDevUrl(new URL("https://mac.tail1234.ts.net:5733/"));
+      expect(yield* service.resolveAvailable()).toEqual([
+        { kind: "tailnet", httpBaseUrl: "https://mac.tail1234.ts.net:5733/" },
+      ]);
+    }),
+  );
+
+  effectIt.effect("advertises a non-loopback LAN devUrl as a lan direct endpoint", () =>
+    Effect.gen(function* () {
+      const service = yield* makeWithDevUrl(new URL("http://192.168.1.42:5733/"));
+      expect(yield* service.resolveAvailable()).toEqual([
+        { kind: "lan", httpBaseUrl: "http://192.168.1.42:5733/" },
+      ]);
+    }),
+  );
+
+  effectIt.effect.each([
+    "http://127.0.0.1:5733/",
+    "http://localhost:5733/",
+    "http://[::1]:5733/",
+    "http://sub.localhost:5733/",
+  ])("does not advertise loopback devUrl %s", (rawUrl) =>
+    Effect.gen(function* () {
+      const service = yield* makeWithDevUrl(new URL(rawUrl));
+      expect(yield* service.resolveAvailable()).toEqual([]);
+    }),
+  );
+});
+
 describe("probeCloudMetadata", () => {
   const probeAgainst = (onConnection: (socket: NodeNet.Socket) => void) =>
     Effect.acquireRelease(

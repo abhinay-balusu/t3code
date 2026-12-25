@@ -1,4 +1,5 @@
 import {
+  connectedPairingEndpoints,
   delegatableScopes,
   endpointDefaultPreferenceKey,
   environmentAccessLists,
@@ -34,6 +35,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
+import * as Option from "effect/Option";
 
 import { isPinnedSectionBoundary } from "../../hooks/useEnvironmentPin";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
@@ -105,6 +107,7 @@ import {
   readEnvironmentScope,
   useEnvironmentScope,
   useEnvironmentSessionState,
+  usePreparedConnection,
 } from "~/state/session";
 import { useEnvironmentQuery } from "~/state/query";
 import {
@@ -122,6 +125,7 @@ import {
   useEnvironment,
   useEnvironments,
   usePrimaryEnvironment,
+  useRelayEnvironmentDiscovery,
 } from "~/state/environments";
 import { requestConfirmDialog } from "~/confirmDialog";
 import { useSetEnvironmentPinned } from "~/hooks/useEnvironmentPin";
@@ -154,6 +158,7 @@ import {
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
+import { mergePairingEndpoints, PairMobileQrButton } from "./PairMobileQrButton";
 
 const DEFAULT_TAILSCALE_SERVE_PORT = 443;
 const EMPTY_ADVERTISED_ENDPOINTS: ReadonlyArray<AdvertisedEndpoint> = [];
@@ -467,8 +472,21 @@ function ConnectionsSettingsContent({
   const canReadRelay = useEnvironmentScope(accessEnvironmentId, AuthRelayReadScope);
   const canMaintain = useEnvironmentScope(accessEnvironmentId, AuthEnvironmentMaintainScope);
   const canManageRelay = useEnvironmentScope(accessEnvironmentId, AuthRelayWriteScope);
+  const canWritePrimaryAccess = useEnvironmentScope(primaryEnvironmentId, AuthAccessWriteScope);
+  const canMaintainPrimary = useEnvironmentScope(
+    primaryEnvironmentId,
+    AuthEnvironmentMaintainScope,
+  );
   const canManageLocalBackend = isPrimaryAccess && !isLocalEnvironmentDisabled() && canMaintain;
+  const canManagePrimaryLocalBackend =
+    primaryEnvironmentId !== null && !isLocalEnvironmentDisabled() && canMaintainPrimary;
   const showsAccess = view === "access";
+  const accessPrepared = Option.getOrNull(usePreparedConnection(accessEnvironmentId));
+  const relayDiscovery = useRelayEnvironmentDiscovery();
+  const accessConnectHttpBaseUrl =
+    accessEnvironmentId === null
+      ? undefined
+      : relayDiscovery.environments.get(accessEnvironmentId)?.environment.endpoint.httpBaseUrl;
   const authAccessChanges = useEnvironmentQuery(
     showsAccess && canReadAccess && accessEnvironmentId !== null
       ? authEnvironment.accessChanges({
@@ -479,7 +497,9 @@ function ConnectionsSettingsContent({
     m,
   );
   const desktopNetworkAccess = useEnvironmentQuery(
-    showsAccess && canManageLocalBackend && desktopBridge ? desktopNetworkAccessStateAtom : null,
+    (showsAccess ? canManageLocalBackend : canManagePrimaryLocalBackend) && desktopBridge
+      ? desktopNetworkAccessStateAtom
+      : null,
     m,
   );
   const desktopWsl = useEnvironmentQuery(
@@ -1123,6 +1143,21 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
     (accessPolicy !== undefined && isManagedSettingPath(accessPolicy, "enablePreviewTunnel")
       ? gt`Managed by ${{ organization: accessPolicy.organization }}.`
       : undefined);
+  const sharingEndpoints =
+    accessEnvironment === null
+      ? visibleDesktopAdvertisedEndpoints
+      : mergePairingEndpoints(
+          visibleDesktopAdvertisedEndpoints,
+          connectedPairingEndpoints(
+            {
+              entry: accessEnvironment.entry,
+              directEndpoints: accessEnvironment.serverConfig?.directEndpoints,
+              prepared: accessPrepared,
+              connectHttpBaseUrl: accessConnectHttpBaseUrl,
+            },
+            m,
+          ),
+        );
   const primarySettings = (
     <>
       {renameDialog}
@@ -1142,7 +1177,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
               credentials: createdPairingCredentials,
               servedByEnvironment: isPrimaryAccess,
               endpointUrl: desktopServerExposureState?.endpointUrl,
-              endpoints: visibleDesktopAdvertisedEndpoints,
+              endpoints: sharingEndpoints,
               defaultEndpointKey: defaultDesktopAdvertisedEndpointKey,
             },
           })}
@@ -1651,6 +1686,14 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
           <div className="flex items-center gap-1">
             {savedServerUpdateTargets.length > 0 ? (
               <ServerUpdatesAction targets={savedServerUpdateTargets} variant="ghost-muted" />
+            ) : null}
+            {primaryEnvironment !== null &&
+            primaryEnvironment.connection.phase === "connected" &&
+            canWritePrimaryAccess ? (
+              <PairMobileQrButton
+                environment={primaryEnvironment}
+                advertisedEndpoints={visibleDesktopAdvertisedEndpoints}
+              />
             ) : null}
             {/* Actions on several machines at once, such as linking several, go here. */}
             <AddEnvironmentDialog

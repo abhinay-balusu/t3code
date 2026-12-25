@@ -23,6 +23,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   formatHostForUrl,
   isBenchmarkingAddressHost,
+  isLocalLoopbackHost,
   isTailnetHost,
   isWildcardHost,
 } from "@t3tools/shared/hostClassification";
@@ -184,6 +185,36 @@ export const probeCloudMetadata = (host = CLOUD_METADATA_ADDRESS, port = 80) =>
     return Effect.sync(() => socket.destroy());
   });
 
+const resolveDevUrlEndpoint = (devUrl: URL | undefined): ServerDirectEndpoint | null => {
+  if (devUrl === undefined || (devUrl.protocol !== "http:" && devUrl.protocol !== "https:")) {
+    return null;
+  }
+  const { hostname } = devUrl;
+  if (
+    isLocalLoopbackHost(hostname) ||
+    isWildcardHost(hostname) ||
+    /(?:^|\.)localhost\.?$/iu.test(hostname) ||
+    /^\[::ffff:(?:7f[\da-f]{2}:|0:0\]$)/iu.test(hostname)
+  ) {
+    return null;
+  }
+  return {
+    kind: isTailnetHost(hostname) ? "tailnet" : "lan",
+    httpBaseUrl: `${devUrl.origin}/`,
+  };
+};
+
+const mergeDirectEndpoint = (
+  endpoints: ReadonlyArray<ServerDirectEndpoint>,
+  candidate: ServerDirectEndpoint | null,
+): ReadonlyArray<ServerDirectEndpoint> => {
+  if (candidate === null) return endpoints;
+  const candidateOrigin = new URL(candidate.httpBaseUrl).origin;
+  return endpoints.some((endpoint) => new URL(endpoint.httpBaseUrl).origin === candidateOrigin)
+    ? endpoints
+    : [...endpoints, candidate];
+};
+
 /** @public */
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
@@ -266,14 +297,16 @@ export const make = Effect.gen(function* () {
     );
   }
 
+  const devUrlEndpoint = resolveDevUrlEndpoint(config.devUrl);
   const resolveAvailable = Effect.fn("DirectEndpoints.resolveAvailable")(function* () {
     const endpoints = yield* config.loopbackByDefault
       ? resolveConnectOnly
       : resolveBound(config.host);
     const servedUrl = yield* Ref.get(servedEndpoint);
-    return Option.isSome(servedUrl)
+    const resolved = Option.isSome(servedUrl)
       ? [...endpoints, { kind: "tailnet" as const, httpBaseUrl: servedUrl.value }]
       : endpoints;
+    return mergeDirectEndpoint(resolved, devUrlEndpoint);
   });
 
   const resolve = Effect.gen(function* () {
