@@ -5,14 +5,18 @@ import {
   managedCapabilityDenial,
   type ManagedPolicySummary,
 } from "@t3tools/contracts/managedPolicy";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import type * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
+import type { EnvironmentPresentation } from "../../state/environments";
 import { render } from "../../../test/render";
 import { CreatePairingLink, PairingLinkListRow } from "./AuthorizedClientsSettings";
+import { PairMobileQrButton } from "./PairMobileQrButton";
 
 const localId = EnvironmentId.make("local");
 const serviceId = EnvironmentId.make("service");
@@ -26,6 +30,7 @@ const state = vi.hoisted(() => ({
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
   usePrimaryEnvironmentId: (() => state.primaryEnvironmentId) as never,
+  useRelayEnvironmentDiscovery: (() => ({ environments: new Map() })) as never,
 }));
 vi.mock(import("../../state/server"), async (original) => {
   const [actual, { Atom }] = await Promise.all([original(), import("effect/reactivity")]);
@@ -51,6 +56,13 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
 vi.mock(import("~/state/session"), async (original) => ({
   ...(await original()),
   readEnvironmentScope: (() => true) as never,
+  useEnvironmentSessionState: (() => ({
+    data: {
+      authenticated: true,
+      scopes: [...AuthStandardClientScopes],
+    },
+  })) as never,
+  usePreparedConnection: (() => Option.none()) as never,
 }));
 
 const remoteClientsOff: ManagedPolicySummary = {
@@ -179,5 +191,106 @@ describe("PairingLinkListRow", () => {
 
     await expect.element(screen.getByRole("button", { name: "Copied" })).toBeVisible();
     expect(execCommand).toHaveBeenCalledWith("copy");
+  });
+});
+
+describe("PairMobileQrButton", () => {
+  const makeEnvironment = (
+    environmentId: EnvironmentId,
+    directEndpoints?: ReadonlyArray<{
+      readonly kind: "lan" | "tailnet";
+      readonly httpBaseUrl: string;
+    }>,
+  ) =>
+    ({
+      environmentId,
+      label: "MacBook Pro",
+      pinned: false,
+      entry: {
+        environmentId,
+        enabled: true,
+        target: { _tag: "PrimaryConnectionTarget", label: "MacBook Pro" },
+        routes: [],
+      },
+      connection: { phase: "connected" },
+      serverConfig: directEndpoints === undefined ? null : { directEndpoints },
+    }) as unknown as EnvironmentPresentation;
+
+  it("mints a token on click and renders a direct Tailscale QR code", async () => {
+    setup([]);
+    state.createPairingCredential.mockReset();
+    state.createPairingCredential.mockResolvedValue({
+      _tag: "Success",
+      value: {
+        id: "qr-1",
+        credential: "PAIRTOKEN123",
+        subject: "one-time-token",
+        scopes: [...AuthStandardClientScopes],
+        createdAt: DateTime.makeUnsafe("2026-12-24T00:00:00.000Z"),
+        expiresAt: DateTime.makeUnsafe("2999-01-01T00:00:00.000Z"),
+      },
+    });
+    const environment = makeEnvironment(localId, [
+      { kind: "tailnet", httpBaseUrl: "https://mac.tail1234.ts.net:5733/" },
+    ]);
+    await using screen = await render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <PairMobileQrButton environment={environment} />
+      </RegistryContext.Provider>,
+    );
+
+    await screen.getByRole("button", { name: "Pair mobile (QR)" }).click();
+
+    await expect
+      .element(
+        screen.getByRole("img", { name: "Pairing QR code. Scan with the T3 Code mobile app" }),
+      )
+      .toBeVisible();
+    await expect
+      .element(screen.getByText("https://mac.tail1234.ts.net:5733/pair#token=PAIRTOKEN123"))
+      .toBeVisible();
+    expect(state.createPairingCredential).toHaveBeenCalledWith(
+      expect.objectContaining({
+        environmentId: localId,
+        input: expect.objectContaining({ label: "Mobile (QR)" }),
+      }),
+    );
+  });
+
+  it("shows dev:share guidance and raw code when no non-loopback endpoint is available", async () => {
+    setup([]);
+    state.createPairingCredential.mockReset();
+    state.createPairingCredential.mockResolvedValue({
+      _tag: "Success",
+      value: {
+        id: "qr-2",
+        credential: "LOOPBACKTOKEN",
+        subject: "one-time-token",
+        scopes: [...AuthStandardClientScopes],
+        createdAt: DateTime.makeUnsafe("2026-12-24T00:00:00.000Z"),
+        expiresAt: DateTime.makeUnsafe("2999-01-01T00:00:00.000Z"),
+      },
+    });
+    await using screen = await render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <PairMobileQrButton environment={makeEnvironment(localId, [])} />
+      </RegistryContext.Provider>,
+    );
+
+    await screen.getByRole("button", { name: "Pair mobile (QR)" }).click();
+
+    await expect.element(screen.getByText("vp run dev:share")).toBeVisible();
+    await expect.element(screen.getByText("LOOPBACKTOKEN")).toBeVisible();
+  });
+
+  it("disables the button when remote clients are denied by managed policy", async () => {
+    setup([[serviceId, remoteClientsOff]]);
+    await using screen = await render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <PairMobileQrButton environment={makeEnvironment(serviceId, [])} />
+      </RegistryContext.Provider>,
+    );
+
+    await expect.element(screen.getByRole("button", { name: "Pair mobile (QR)" })).toBeDisabled();
   });
 });
